@@ -165,6 +165,10 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
 
     // Traffic log for diagnostics; ?since=<id> returns only newer entries
     this.app.get("/api/debug/log", (req: Request, res: Response) => {
+      if (!this.traffic.isEnabled()) {
+        res.status(404).json({ error: 'Logging is turned off in the app settings' });
+        return;
+      }
       const since = Number(req.query.since) || 0;
       res.json({ startedAt: this.traffic.startedAt, entries: this.traffic.since(since) });
     });
@@ -758,6 +762,11 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
 
   public getPort(): number {
     return this.port;
+  }
+
+  /** Turns the traffic log at /api/debug/log on or off. */
+  public setTrafficLogging(enabled: boolean): void {
+    this.traffic.setEnabled(enabled);
   }
 
   public isRunning(): boolean {

@@ -54,10 +54,67 @@
     Saving pushes the new GUI straight to the display.
   </p>
 
+  <h1>Diagnostics</h1>
+
+  <div class="card">
+    <label>
+      <input id="traffic-log" type="checkbox" disabled />
+      Log display traffic
+    </label>
+    <div id="log-link-row" style="display:none">
+      <a id="log-url" href="#" target="_blank" rel="noopener"></a>
+    </div>
+    <p id="log-error" class="error" style="display:none"></p>
+  </div>
+
+  <p class="hint">
+    Records the requests and messages between the display and Homey, for
+    troubleshooting. While it is on, anyone on your network can open the log.
+    Turning it off or restarting the app clears the log.
+  </p>
+
   <script type="text/javascript">
+    function setUpTrafficLog(Homey) {
+      var checkbox = document.getElementById('traffic-log');
+      var linkRow = document.getElementById('log-link-row');
+      var errorText = document.getElementById('log-error');
+
+      function showError(message) {
+        errorText.textContent = message;
+        errorText.style.display = message ? 'block' : 'none';
+      }
+
+      function showLink() {
+        linkRow.style.display = checkbox.checked ? 'block' : 'none';
+      }
+
+      Homey.get('trafficLog', function (err, enabled) {
+        if (err) {
+          showError('Could not read the logging setting');
+          return;
+        }
+        checkbox.checked = enabled === true;
+        checkbox.disabled = false;
+        showLink();
+      });
+
+      checkbox.addEventListener('change', function () {
+        checkbox.disabled = true;
+        Homey.set('trafficLog', checkbox.checked, function (err) {
+          checkbox.disabled = false;
+          if (err) checkbox.checked = !checkbox.checked;
+          showError(err ? 'Could not save the logging setting' : '');
+          showLink();
+        });
+      });
+    }
+
     function onHomeyReady(Homey) {
       var link = document.getElementById('editor-url');
       var copyBtn = document.getElementById('copy-btn');
+      var logLink = document.getElementById('log-url');
+
+      setUpTrafficLog(Homey);
 
       Homey.api('GET', '/editor-url', null, function (err, url) {
         if (err || !url) {
@@ -67,6 +124,8 @@
         } else {
           link.textContent = url;
           link.href = url;
+          logLink.href = url.replace(/\/editor$/, '/api/debug/log');
+          logLink.textContent = logLink.href;
           copyBtn.style.display = 'inline-block';
           copyBtn.addEventListener('click', function () {
             if (navigator.clipboard) {

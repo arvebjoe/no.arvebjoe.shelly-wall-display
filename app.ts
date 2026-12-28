@@ -6,6 +6,9 @@ import { LayoutStore } from './src/layout-store';
 
 const SERVER_PORT = 8123;
 
+/** App setting (boolean) toggled in settings/index.html. */
+const TRAFFIC_LOG_SETTING = 'trafficLog';
+
 module.exports = class ShellyWallDisplayApp extends Homey.App {
   public kioskServer!: KioskServer;
   private layoutStore!: LayoutStore;
@@ -26,6 +29,10 @@ module.exports = class ShellyWallDisplayApp extends Homey.App {
 
       // Create and start the kiosk server
       this.kioskServer = new KioskServer(SERVER_PORT, this.layoutStore);
+      this.applyTrafficLogSetting();
+      this.homey.settings.on('set', (key: string) => {
+        if (key === TRAFFIC_LOG_SETTING) this.applyTrafficLogSetting();
+      });
       await this.kioskServer.start();
 
       this.log(`Kiosk server started on port ${SERVER_PORT}`);
@@ -38,6 +45,13 @@ module.exports = class ShellyWallDisplayApp extends Homey.App {
     }
 
     // Flow cards are device-level and registered in drivers/display/driver.ts
+  }
+
+  /** Logging is off unless it was switched on in the app's settings. */
+  private applyTrafficLogSetting(): void {
+    const enabled = this.homey.settings.get(TRAFFIC_LOG_SETTING) === true;
+    this.kioskServer.setTrafficLogging(enabled);
+    this.log(`Traffic logging ${enabled ? 'enabled' : 'disabled'}`);
   }
 
   /**

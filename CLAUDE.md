@@ -38,7 +38,7 @@ Data flow: Shelly display (browser) ⇄ WebSocket ⇄ `KioskServer` (Express, po
 - **`src/renderer.ts`** — renders a `GuiLayout` to a single self-contained HTML document; used both for the file served to the display and the editor's live preview (preview mode disables the WebSocket runtime). Escapes/sanitizes all user-provided values (colors, image URLs, text).
 - **`src/layout-store.ts`** — persists layout JSON + rendered HTML per device under `/userdata/layouts/` (**the only writable, persistent folder on a Homey Pro**). Writes via temp file + rename to avoid corrupting a served file.
 - **`drivers/display/`** — pairing lists the server's pending (connected-but-unregistered) devices; adding/renaming/deleting a device registers/unregisters its IP with the `KioskServer`. Device identity **is the IP address** (`data.id`). All Flow cards are **device-level** (each card has a `device` arg with `filter: driver_id=display`) and are wired in `driver.ts`: server `scene`/`light` events carry the source IP and trigger `getDeviceTriggerCard(...)` on the matching device; action cards resolve `args.device` to its IP and send only to that display.
-- **`api.ts` + `settings/index.html`** — the app settings page calls `getEditorUrl` via `Homey.api()`; routes are declared in the `api` section of `.homeycompose/app.json`.
+- **`api.ts` + `settings/index.html`** — the app settings page calls `getEditorUrl` via `Homey.api()`; routes are declared in the `api` section of `.homeycompose/app.json`. It also toggles the `trafficLog` app setting (off by default), which turns the traffic log in `src/traffic-log.ts` (`/api/debug/log`) on or off without a restart.
 
 ## Conventions and gotchas
 
