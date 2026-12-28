@@ -7,6 +7,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { LayoutStore } from './src/layout-store';
 import { SCREEN_SIZES, createDefaultLayout, validateLayout, GuiLayout } from './src/layout-types';
 import { renderLayoutHtml } from './src/renderer';
+import { TrafficLog, describeUrl } from './src/traffic-log';
 
 
 
@@ -72,6 +73,11 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
   private pingInterval: NodeJS.Timeout | null = null;
   private layoutStore: LayoutStore;
   private deviceVariables: Map<string, Map<string, string>> = new Map(); // Display variables by IP
+  private deviceScenes: Map<string, Map<string, boolean>> = new Map(); // Last confirmed scene states by IP
+  private deviceLights: Map<string, Map<string, number>> = new Map(); // Last light level by IP and slider ('' = all sliders)
+  private traffic: TrafficLog = new TrafficLog();
+  private connectionIds: WeakMap<WebSocket, number> = new WeakMap(); // Tells sockets apart in the traffic log
+  private nextConnectionId: number = 1;
 
   constructor(port: number = 8123, layoutStore?: LayoutStore) {
     super();
@@ -84,18 +90,34 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
   }
 
   private setupMiddleware(): void {
+    // Log every request once answered. Registered first so requests the
+    // body parsers reject are logged too.
+    this.app.use((req: Request, res: Response, next: NextFunction) => {
+      const url = describeUrl(req.originalUrl);
+      if (!url.path.startsWith('/api/debug/') && !url.path.startsWith('/api/editor/')) {
+        const ip = this.extractClientIp(req);
+        res.on('close', () => {
+          const body: unknown = req.body;
+          this.traffic.add(ip, 'http', {
+            method: req.method,
+            ...url,
+            status: res.statusCode,
+            ...(res.writableFinished ? {} : { aborted: true }),
+            userAgent: req.headers['user-agent'],
+            ...(req.headers.authorization ? { hasAuthorization: true } : {}),
+            ...(body && typeof body === 'object' ? { bodyFields: Object.keys(body) } : {}),
+          });
+        });
+      }
+      next();
+    });
+
     // Parse JSON bodies (used by the editor API); must come before the
     // catch-all text parser, which skips bodies that are already parsed.
     this.app.use(express.json({ limit: "512kb" }));
 
     // Parse text body with limit
     this.app.use(express.text({ type: "*/*", limit: "50kb" }));
-
-    // Logging middleware
-    this.app.use((req: Request, _res: Response, next: NextFunction) => {
-      console.log(`${new Date().toISOString()} ${req.method} ${req.url}`);
-      next();
-    });
   }
 
   private setupRoutes(): void {
@@ -139,6 +161,12 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
         counter: this.pingCounter,
         timestamp: new Date().toISOString()
       });
+    });
+
+    // Traffic log for diagnostics; ?since=<id> returns only newer entries
+    this.app.get("/api/debug/log", (req: Request, res: Response) => {
+      const since = Number(req.query.since) || 0;
+      res.json({ startedAt: this.traffic.startedAt, entries: this.traffic.since(since) });
     });
 
     // --- Static frontend ---
@@ -333,7 +361,14 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
 
     this.wss.on('connection', (ws: WebSocket, req) => {
       const clientIp = this.extractClientIp(req);
-      console.log(`WebSocket client connected from ${clientIp}`);
+      const connection = this.nextConnectionId++;
+      this.connectionIds.set(ws, connection);
+      this.traffic.add(clientIp, 'ws-open', {
+        connection,
+        ...describeUrl(req.url || '/'),
+        userAgent: req.headers['user-agent'],
+        replacesOpenConnection: this.devices.get(clientIp)?.ws?.readyState === WebSocket.OPEN,
+      });
       this.clients.add(ws);
 
       // Register or update device
@@ -370,6 +405,14 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
       ws.on('message', (data: Buffer) => {
         try {
           const message: WebSocketMessage = JSON.parse(data.toString());
+          // Only our own GUI's messages are logged in full; anything else
+          // could be a Home Assistant client sending an access token.
+          const known = message.type === 'scene' || message.type === 'light';
+          this.traffic.add(clientIp, 'ws-in', {
+            connection,
+            type: message.type,
+            ...(known ? { data: message.data } : { fields: Object.keys(message) }),
+          });
           this.handleWebSocketMessage(message, clientIp);
         } catch (error) {
           console.error('Failed to parse WebSocket message:', error);
@@ -384,11 +427,18 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
         }
       });
 
-      ws.on('close', () => {
-        console.log(`WebSocket client disconnected: ${clientIp}`);
+      ws.on('close', (code: number, reason: Buffer) => {
         this.clients.delete(ws);
         const device = this.devices.get(clientIp);
-        if (device) {
+        this.traffic.add(clientIp, 'ws-close', {
+          connection,
+          code,
+          reason: reason.toString(),
+          wasCurrentConnection: device?.ws === ws,
+        });
+        // A reloaded page can connect before its old socket closes; don't
+        // let the late close drop the new connection.
+        if (device?.ws === ws) {
           device.ws = undefined;
         }
       });
@@ -401,8 +451,9 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
       // Send initial status based on registration state
       this.sendDeviceStatus(clientIp);
 
-      // Re-send stored display variables so a reloaded GUI shows current values
+      // Re-send stored state so a reloaded GUI shows current values
       this.sendStoredVariables(clientIp);
+      this.sendStoredState(clientIp);
     });
 
     // Start ping interval for health checks
@@ -410,8 +461,6 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
   }
 
   private handleWebSocketMessage(message: WebSocketMessage, clientIp: string): void {
-    console.log(`Received WebSocket message from ${clientIp}:`, message);
-
     // Only process messages from registered devices
     const device = this.devices.get(clientIp);
     if (!device || !device.registered) {
@@ -432,11 +481,14 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
           ? message.data.name : 'light';
         if (message.data.value !== undefined) {
           // Layout-based GUIs send the level's configured 0-1 value directly
-          this.emit('light', clientIp, sliderName, Math.max(0, Math.min(1, message.data.value)));
+          const value = Math.max(0, Math.min(1, message.data.value));
+          this.rememberLight(clientIp, sliderName, value);
+          this.emit('light', clientIp, sliderName, value);
         } else if (message.data.strength !== undefined) {
           // The default GUI sends a discrete level (0-3); convert to 0-1 for Homey
           const lightLevels = [0, 0.05, 0.50, 1.00]; // OFF, LOW, MEDIUM, FULL
           const normalizedStrength = lightLevels[message.data.strength] || 0;
+          this.rememberLight(clientIp, sliderName, normalizedStrength);
           this.emit('light', clientIp, sliderName, normalizedStrength);
         }
         break;
@@ -450,6 +502,8 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
   private sendToClient(client: WebSocket, response: WebSocketResponse): void {
     if (client.readyState === WebSocket.OPEN) {
       client.send(JSON.stringify(response));
+      const ip = [...this.devices.values()].find((device) => device.ws === client)?.ip ?? 'unknown';
+      this.traffic.add(ip, 'ws-out', { connection: this.connectionIds.get(client), ...response });
     }
   }
 
@@ -459,7 +513,7 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
     if (device?.ws && device.ws.readyState === WebSocket.OPEN) {
       this.sendToClient(device.ws, response);
     } else {
-      console.warn(`Cannot send ${response.type} to ${ip}: device not connected`);
+      this.traffic.add(ip, 'ws-out-failed', { reason: 'device not connected', ...response });
     }
   }
 
@@ -469,6 +523,13 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
     const isActive = typeof active === 'string' ? active === 'true' : active;
 
     console.log(`Scene complete called for ${ip} with name: ${name}, active: ${active} (converted to boolean: ${isActive})`);
+
+    let scenes = this.deviceScenes.get(ip);
+    if (!scenes) {
+      scenes = new Map();
+      this.deviceScenes.set(ip, scenes);
+    }
+    scenes.set(name, isActive);
 
     this.sendToDevice(ip, {
       type: 'scene-complete',
@@ -482,6 +543,11 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
   lightLevelComplete(ip: string, name: string | undefined, strength: number) {
     console.log(`Light level complete called for ${ip}, slider: ${name || '(all)'}, strength: ${strength}`);
 
+    this.rememberLight(ip, name, strength);
+    this.sendToDevice(ip, this.lightMessage(name, strength));
+  }
+
+  private lightMessage(name: string | undefined, strength: number): WebSocketResponse {
     // Convert 0-1 range back to discrete level (0-3) for the legacy default GUI
     const lightLevels = [0, 0.05, 0.50, 1.00]; // OFF, LOW, MEDIUM, FULL
     let discreteLevel = 0;
@@ -498,9 +564,39 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
 
     // Layout-based GUIs use the raw value and snap to their own levels;
     // the name targets one slider (undefined moves all sliders)
-    this.sendToDevice(ip, {
+    return {
       type: 'light-complete',
       data: { name, strength: discreteLevel, value: strength }
+    };
+  }
+
+  /** Remembers a slider's level; no name means every slider was set. */
+  private rememberLight(ip: string, name: string | undefined, value: number): void {
+    let lights = this.deviceLights.get(ip);
+    if (!lights || !name) {
+      // Setting all sliders replaces the levels of individual ones
+      lights = new Map();
+      this.deviceLights.set(ip, lights);
+    }
+    lights.set(name || '', value);
+  }
+
+  /**
+   * Sends the last known scene and light state to a (re)connected display.
+   * The page always starts with everything off, so without this a reload
+   * would show the wrong state.
+   */
+  private sendStoredState(ip: string): void {
+    const device = this.devices.get(ip);
+    if (!device?.ws || !device.registered) return;
+    const ws = device.ws;
+
+    this.deviceScenes.get(ip)?.forEach((active, name) => {
+      this.sendToClient(ws, { type: 'scene-complete', data: { name, active } });
+    });
+    // The all-sliders level was stored first, so named levels override it
+    this.deviceLights.get(ip)?.forEach((value, name) => {
+      this.sendToClient(ws, this.lightMessage(name || undefined, value));
     });
   }
 
@@ -572,7 +668,7 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
 
           // Remove device after 3 failed pings (90 seconds of no response)
           if (device.failedPings >= 3) {
-            console.log(`Device ${ip} failed health check, removing`);
+            this.traffic.add(ip, 'health-check-failed', { failedPings: device.failedPings });
             device.ws.close();
             this.devices.delete(ip);
           }
@@ -620,6 +716,8 @@ export class KioskServer extends (EventEmitter as new () => TypedEmitter<KioskEv
     this.preRegisteredDevices.delete(ip);
     this.deviceNames.delete(ip);
     this.deviceVariables.delete(ip);
+    this.deviceScenes.delete(ip);
+    this.deviceLights.delete(ip);
 
     const device = this.devices.get(ip);
     if (device) {
